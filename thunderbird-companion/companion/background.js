@@ -42,9 +42,19 @@ function connectNative() {
 
   try {
     const port = messenger.runtime.connectNative(HOST_NAME);
-    nativePort = port;
-
-    port.onMessage.addListener(onNativeMessage);
+    // Publish the port only after the host confirms it uses the isolated queue.
+    port.onMessage.addListener((message) => {
+      if (message.type === "hello_ack") {
+        if (message.bridgeProtocol !== 2) {
+          port.disconnect();
+          return;
+        }
+        nativePort = port;
+        scheduleSync(0);
+      } else if (port === nativePort) {
+        onNativeMessage(port, message);
+      }
+    });
     port.onDisconnect.addListener(() => {
       const error = messenger.runtime.lastError;
       if (error) {
@@ -61,8 +71,7 @@ function connectNative() {
       }
     });
 
-    postNative({ type: "hello", extensionVersion: messenger.runtime.getManifest().version });
-    scheduleSync(0);
+    port.postMessage({ type: "hello", bridgeProtocol: 2 });
   } catch (error) {
     console.warn("Thunderbird Companion: native bridge unavailable", error);
     if (!reconnectTimer) {
@@ -152,10 +161,11 @@ async function buildSnapshot() {
   };
 }
 
-async function markAllRead() {
+async function markAllRead(checkCurrent) {
   const { unread } = await collectMailboxState();
   const batchSize = 25;
   for (let offset = 0; offset < unread.length; offset += batchSize) {
+    checkCurrent();
     await Promise.all(
       unread
         .slice(offset, offset + batchSize)
@@ -169,14 +179,19 @@ async function syncSnapshot() {
     syncAgain = true;
     return;
   }
+  const port = nativePort;
   syncRunning = true;
 
   try {
     const snapshot = await buildSnapshot();
-    postNative({ type: "snapshot", data: snapshot });
+    if (port === nativePort) {
+      postNative({ type: "snapshot", data: snapshot });
+    }
   } catch (error) {
     console.error("Thunderbird Companion: mailbox snapshot failed", error);
-    postNative({ type: "snapshot_error", error: String(error) });
+    if (port === nativePort) {
+      postNative({ type: "snapshot_error", error: String(error) });
+    }
   } finally {
     syncRunning = false;
     if (syncAgain) {
@@ -201,7 +216,7 @@ function validMessageId(value) {
   return Number.isInteger(id) && id >= 0 ? id : null;
 }
 
-async function moveToTrash(command) {
+async function moveToTrash(command, checkCurrent) {
   const id = validMessageId(command.id);
   if (id === null || !command.accountId || !command.folderPath) {
     throw new Error("Missing message or folder");
@@ -239,14 +254,30 @@ async function moveToTrash(command) {
   if (!capabilities.canDeleteMessages) {
     throw new Error("Cannot move messages out of this folder");
   }
+  checkCurrent();
   await messenger.messages.move([id], trash.id);
 }
 
-async function executeCommand(command) {
+async function executeCommand(port, command) {
   const op = command && command.op;
   const seq = command && command.seq;
 
+  // A native port belongs to exactly one host session. Work may wait behind
+  // earlier commands or asynchronous folder lookups after the host accepts it.
+  function checkCurrent() {
+    if (nativePort !== port) {
+      throw new Error("Mail session changed");
+    }
+    if (
+      op !== "refresh" && op !== "compose" &&
+      (!Number.isSafeInteger(command.expiresAt) || Date.now() >= command.expiresAt)
+    ) {
+      throw new Error("Mail action expired");
+    }
+  }
+
   try {
+    checkCurrent();
     if (op === "open_message") {
       const id = validMessageId(command.id);
       if (id === null) {
@@ -260,7 +291,7 @@ async function executeCommand(command) {
       }
       await messenger.messages.update(id, { read: true });
     } else if (op === "mark_all_read") {
-      await markAllRead();
+      await markAllRead(checkCurrent);
     } else if (op === "archive") {
       const id = validMessageId(command.id);
       if (id === null) {
@@ -268,7 +299,7 @@ async function executeCommand(command) {
       }
       await messenger.messages.archive([id]);
     } else if (op === "trash") {
-      await moveToTrash(command);
+      await moveToTrash(command, checkCurrent);
     } else if (op === "compose") {
       await messenger.compose.beginNew();
     } else if (op === "reply") {
@@ -281,9 +312,15 @@ async function executeCommand(command) {
       throw new Error(`unsupported operation: ${String(op)}`);
     }
 
+    if (nativePort !== port) {
+      return;
+    }
     postNative({ type: "action_result", seq, op, ok: true });
     await syncSnapshot();
   } catch (error) {
+    if (nativePort !== port) {
+      return;
+    }
     console.error(`Thunderbird Companion: ${String(op)} failed`, error);
     postNative({
       type: "action_result",
@@ -295,12 +332,12 @@ async function executeCommand(command) {
   }
 }
 
-function onNativeMessage(message) {
+function onNativeMessage(port, message) {
   if (!message || message.type !== "commands" || !Array.isArray(message.commands)) {
     return;
   }
   for (const command of message.commands) {
-    commandChain = commandChain.then(() => executeCommand(command));
+    commandChain = commandChain.then(() => executeCommand(port, command));
   }
 }
 

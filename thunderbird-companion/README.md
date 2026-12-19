@@ -79,17 +79,19 @@ Trash folder and never calls permanent delete. If the destination is missing
 or ambiguous, the action fails. Cached rows are read-only while disconnected.
 
 After upgrading, select **Update companion** and install the rebuilt XPI in
-Thunderbird. Both the native host and the extension must be updated.
+Thunderbird. Both the native host and the extension must be updated. Protocol
+2 uses a separate state directory. It never imports pending commands from
+the old queue.
 
 ## Settings
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
+| `show_open_message`, `show_reply`, `show_mark_read`, `show_archive` | `bool` | `true` | Show each message button independently. |
+| `show_trash` | `bool` | `false` | Enable Move to Trash. |
 | `notify_new` | `bool` | `false` | Show Noctalia notifications for newly reported unread messages. |
 | `max_messages` | `int` | `20` | Recent unread rows shown in the panel (5–50). |
 | `thunderbird_command` | `string` | `thunderbird` | Command used for launch and fallback compose actions. |
-| `show_open_message`, `show_reply`, `show_mark_read`, `show_archive` | `bool` | `true` | Show each message button independently. |
-| `show_trash` | `bool` | `false` | Enable Move to Trash. |
 | Widget `glyph` | `glyph` | `mail` | Bar icon. |
 
 ## IPC
@@ -99,18 +101,18 @@ noctalia msg plugin mdj2812/thunderbird-companion:bridge all refresh
 noctalia msg plugin mdj2812/thunderbird-companion:bridge all compose
 noctalia msg plugin mdj2812/thunderbird-companion:bridge all launch
 noctalia msg plugin mdj2812/thunderbird-companion:bridge all setup
-noctalia msg plugin mdj2812/thunderbird-companion:bridge all cmd '{"op":"mark_all_read"}'
-noctalia msg plugin mdj2812/thunderbird-companion:bridge all cmd '{"op":"mark_read","id":123}'
-noctalia msg plugin mdj2812/thunderbird-companion:bridge all cmd '{"op":"reply","id":123}'
+noctalia msg plugin mdj2812/thunderbird-companion:bridge all cmd '{"op":"mark_read","id":123,"session":"SESSION"}'
 ```
 
 `cmd` accepts `open_message`, `mark_read`, `archive`, and `reply` operations
-with the current numeric Thunderbird message `id`, plus `mark_all_read` without
-an ID. Message IDs are session-scoped, so scripts should obtain them from the
-latest bridge snapshot rather than storing them. Pass its `session` to reject
-requests from an earlier connection. The optional `trash` command requires
-`show_trash`, a visible message ID and the matching `session` from that same
-snapshot. Queued message actions expire after 15 seconds.
+with a numeric message `id`, plus `mark_all_read` without an ID. The optional
+`trash` command requires `show_trash` and an ID visible in the panel.
+
+**IPC change:** All of these operations now require the current `session`.
+Replace `SESSION` and `123` above with the session and message ID from the
+same `snapshot.json` in the state directory below. IDs can be reused after
+a restart. Pending actions expire after 15 seconds or a disconnect. A mail
+operation already handed to the client can still finish.
 
 ## Notes
 
@@ -119,12 +121,16 @@ snapshot. Queued message actions expire after 15 seconds.
   It does not read or export message bodies.
 - Snapshot files contain sender, subject, date, account, folder, and unread
   state. They are stored with user-only permissions under
-  `$XDG_STATE_HOME/noctalia/thunderbird-companion/` (or
-  `~/.local/state/noctalia/thunderbird-companion/`).
+  `$XDG_STATE_HOME/noctalia/thunderbird-companion/v2/` (or
+  `~/.local/state/noctalia/thunderbird-companion/v2/`).
 - Connected status comes from the native host's short-lived heartbeat, not from
   the cached snapshot. Removing the extension or closing Thunderbird therefore
   changes the plugin to offline while retaining cached messages. Only one native
-  host can own the state directory at a time; overlapping connections retry.
+  host owns the state directory at a time. The extension retries after a
+  disconnect. A host waiting for input exits after 15 seconds of silence.
+  A suspended host retains its lock. Resume it and allow up to 15 seconds
+  for idle recovery. If necessary, close the owning client and verify that
+  the host has exited before reopening. Never remove a live state directory.
 - Setup copies the bundled native host, builds the bundled MailExtension, and
   writes the per-user native-host registration and XPI paths documented above.
   Panel buttons launch `thunderbird about:addons` or `xdg-open` only when

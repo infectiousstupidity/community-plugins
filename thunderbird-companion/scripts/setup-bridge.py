@@ -131,7 +131,7 @@ def install(paths: dict[str, Path]) -> str:
         raise ValueError("unsupported bridge version schema")
     version = require_string(bridge_version.get("version"), "bridge version")
     bridge_protocol = bridge_version.get("bridgeProtocol")
-    if bridge_protocol != 1:
+    if bridge_protocol != 2:
         raise ValueError("unsupported bridge protocol")
     if bridge_version.get("extensionId") != EXTENSION_ID:
         raise ValueError("bridge version has an unexpected extension ID")

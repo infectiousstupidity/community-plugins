@@ -17,6 +17,7 @@ import fcntl
 import json
 import os
 import secrets
+import select
 import struct
 import sys
 import time
@@ -39,13 +40,16 @@ ALLOWED_COMMANDS = {
 STATE_HOME = Path(
     os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state"
 ).expanduser()
-BRIDGE_DIR = STATE_HOME / "noctalia" / "thunderbird-companion"
+# Older hosts do not lock or check sessions. Never share their command queue.
+BRIDGE_DIR = STATE_HOME / "noctalia" / "thunderbird-companion" / "v2"
 SNAPSHOT_PATH = BRIDGE_DIR / "snapshot.json"
 COMMAND_DIR = BRIDGE_DIR / "commands"
 ACTION_RESULT_PATH = BRIDGE_DIR / "action-result.json"
 BRIDGE_ERROR_PATH = BRIDGE_DIR / "bridge-error.json"
 CONNECTION_PATH = BRIDGE_DIR / "connection.json"
 HEARTBEAT_INTERVAL_SECONDS = 2.0
+IDLE_TIMEOUT_SECONDS = 15
+COMMAND_TTL_MS = 15000
 
 
 def ensure_bridge_dir() -> None:
@@ -96,7 +100,11 @@ def read_exact(length: int) -> bytes | None:
     chunks: list[bytes] = []
     remaining = length
     while remaining > 0:
-        chunk = sys.stdin.buffer.read(remaining)
+        # The extension polls every 1.5 s. Release ownership if it goes silent.
+        # Use unbuffered reads so select also works for back-to-back frames.
+        if not select.select([sys.stdin], [], [], IDLE_TIMEOUT_SECONDS)[0]:
+            return None
+        chunk = os.read(sys.stdin.fileno(), remaining)
         if not chunk:
             return None
         chunks.append(chunk)
@@ -130,7 +138,9 @@ def send_native_message(payload: dict[str, Any]) -> None:
 
 
 def valid_command(payload: Any, session: str) -> dict[str, Any] | None:
-    if not isinstance(payload, dict) or payload.get("op") not in ALLOWED_COMMANDS:
+    if not isinstance(payload, dict) or not isinstance(payload.get("op"), str):
+        return None
+    if payload["op"] not in ALLOWED_COMMANDS:
         return None
     command = {
         "op": payload["op"],
@@ -141,8 +151,9 @@ def valid_command(payload: Any, session: str) -> dict[str, Any] | None:
         queued_at = payload.get("queuedAt")
         if payload.get("session") != session or not isinstance(queued_at, int):
             return None
-        if not 0 <= int(time.time() * 1000) - queued_at <= 15000:
+        if not 0 <= int(time.time() * 1000) - queued_at < COMMAND_TTL_MS:
             return None
+        command["expiresAt"] = queued_at + COMMAND_TTL_MS
     if payload["op"] == "trash":
         for key in ("accountId", "folderPath", "headerMessageId"):
             if not isinstance(payload.get(key), str):
@@ -186,13 +197,6 @@ def take_commands(session: str) -> list[dict[str, Any]]:
 def handle_message(message: dict[str, Any], session: str) -> dict[str, Any]:
     message_type = message.get("type")
 
-    if message_type == "hello":
-        return {
-            "type": "hello_ack",
-            "host": HOST_NAME,
-            "hostTime": int(time.time() * 1000),
-        }
-
     if message_type == "snapshot":
         snapshot = message.get("data")
         if not isinstance(snapshot, dict) or snapshot.get("schemaVersion") != 1:
@@ -234,6 +238,10 @@ def handle_message(message: dict[str, Any], session: str) -> dict[str, Any]:
 
 
 def main() -> int:
+    # During an upgrade an older extension can still start the installed host.
+    hello = read_native_message()
+    if not hello or hello.get("type") != "hello" or hello.get("bridgeProtocol") != 2:
+        return 0
     ensure_bridge_dir()
     # Overlapping native connections must not alternate heartbeats or claim
     # each other's commands. The extension retries after a disconnect.
@@ -254,6 +262,7 @@ def serve() -> int:
     last_heartbeat = time.monotonic()
     write_connection_status(session, connected_at)
     try:
+        send_native_message({"type": "hello_ack", "bridgeProtocol": 2, "host": HOST_NAME})
         while True:
             try:
                 message = read_native_message()

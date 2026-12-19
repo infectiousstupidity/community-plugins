@@ -9,7 +9,7 @@ local STALE_AFTER_MS = 150000
 local CONNECTION_STALE_AFTER_SECONDS = 15
 local MAX_SEEN_MESSAGES = 500
 local BRIDGE_DATA_DIR_NAME = "noctalia-thunderbird-companion"
-local BRIDGE_STATE_RELATIVE_PATH = "noctalia/thunderbird-companion"
+local BRIDGE_STATE_RELATIVE_PATH = "noctalia/thunderbird-companion/v2"
 local NATIVE_HOST_NAME = "dev.noctalia.thunderbird_companion"
 local EXTENSION_ID = "thunderbird-companion@mdj2812.github.io"
 
@@ -369,7 +369,10 @@ local function queue_bridge_command(command)
     seq = command.seq or next_command_seq(),
   }
   if command.op ~= "refresh" and command.op ~= "compose" then
-    if state.status ~= "online" or not state.session or command.session ~= state.session then
+    if type(command.session) ~= "string" or command.session == "" then
+      return false, "include the session from the current snapshot"
+    end
+    if state.status ~= "online" or command.session ~= state.session then
       return false, "mail session changed or offline"
     end
     encoded_command.session = state.session
@@ -591,10 +594,6 @@ function onIpc(event, payload)
   elseif event == "cmd" and payload then
     local ok, command = pcall(noctalia.json.decode, payload)
     if ok and type(command) == "table" then
-      -- Existing IPC callers supply only an ID. Trash requires an explicit session.
-      if command.op ~= "trash" and command.session == nil then
-        command.session = state.session
-      end
       command.seq = command.seq or next_command_seq()
       handle_command(command)
     end
