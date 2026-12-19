@@ -29,6 +29,7 @@ ALLOWED_COMMANDS = {
     "mark_read",
     "mark_all_read",
     "archive",
+    "trash",
     "compose",
     "reply",
     "refresh",
@@ -127,14 +128,26 @@ def send_native_message(payload: dict[str, Any]) -> None:
     sys.stdout.buffer.flush()
 
 
-def valid_command(payload: Any) -> dict[str, Any] | None:
+def valid_command(payload: Any, session: str) -> dict[str, Any] | None:
     if not isinstance(payload, dict) or payload.get("op") not in ALLOWED_COMMANDS:
         return None
     command = {
         "op": payload["op"],
         "seq": payload.get("seq"),
     }
-    if payload["op"] in {"open_message", "mark_read", "archive", "reply"}:
+    # Message IDs can be reused after a restart. Never replay an old queue.
+    if payload["op"] not in {"compose", "refresh"}:
+        queued_at = payload.get("queuedAt")
+        if payload.get("session") != session or not isinstance(queued_at, int):
+            return None
+        if not 0 <= int(time.time() * 1000) - queued_at <= 15000:
+            return None
+    if payload["op"] == "trash":
+        for key in ("accountId", "folderPath", "headerMessageId"):
+            if not isinstance(payload.get(key), str):
+                return None
+            command[key] = payload[key]
+    if payload["op"] in {"open_message", "mark_read", "archive", "reply", "trash"}:
         message_id = payload.get("id")
         if not isinstance(message_id, int) or isinstance(message_id, bool) or message_id < 0:
             return None
@@ -142,7 +155,7 @@ def valid_command(payload: Any) -> dict[str, Any] | None:
     return command
 
 
-def take_commands() -> list[dict[str, Any]]:
+def take_commands(session: str) -> list[dict[str, Any]]:
     processing = sorted(COMMAND_DIR.glob("processing-command-*.json"))
     for command_path in sorted(COMMAND_DIR.glob("command-*.json")):
         claimed = command_path.with_name(f"processing-{command_path.name}")
@@ -156,7 +169,7 @@ def take_commands() -> list[dict[str, Any]]:
     for path in processing:
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-            command = valid_command(payload)
+            command = valid_command(payload, session)
             if command:
                 commands.append(command)
         except (OSError, json.JSONDecodeError) as error:
@@ -169,7 +182,7 @@ def take_commands() -> list[dict[str, Any]]:
     return commands
 
 
-def handle_message(message: dict[str, Any]) -> dict[str, Any]:
+def handle_message(message: dict[str, Any], session: str) -> dict[str, Any]:
     message_type = message.get("type")
 
     if message_type == "hello":
@@ -183,6 +196,7 @@ def handle_message(message: dict[str, Any]) -> dict[str, Any]:
         snapshot = message.get("data")
         if not isinstance(snapshot, dict) or snapshot.get("schemaVersion") != 1:
             return {"type": "error", "error": "invalid snapshot"}
+        snapshot["session"] = session
         snapshot["receivedAt"] = int(time.time() * 1000)
         atomic_write_json(SNAPSHOT_PATH, snapshot)
         try:
@@ -213,7 +227,7 @@ def handle_message(message: dict[str, Any]) -> dict[str, Any]:
         return {"type": "ack", "for": "action_result"}
 
     if message_type == "poll":
-        return {"type": "commands", "commands": take_commands()}
+        return {"type": "commands", "commands": take_commands(session)}
 
     return {"type": "error", "error": "unsupported message type"}
 
@@ -234,7 +248,7 @@ def main() -> int:
                 if now - last_heartbeat >= HEARTBEAT_INTERVAL_SECONDS:
                     write_connection_status(session, connected_at)
                     last_heartbeat = now
-                send_native_message(handle_message(message))
+                send_native_message(handle_message(message, session))
             except (BrokenPipeError, EOFError):
                 return 0
             except Exception as error:  # Keep the host alive for recoverable input errors.

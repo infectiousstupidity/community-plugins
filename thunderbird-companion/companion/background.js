@@ -138,6 +138,7 @@ async function buildSnapshot() {
 
   return {
     schemaVersion: 1,
+    extensionVersion: messenger.runtime.getManifest().version,
     generatedAt: Date.now(),
     unreadCount: unread.length,
     accounts: accounts.map((account) => ({
@@ -200,6 +201,47 @@ function validMessageId(value) {
   return Number.isInteger(id) && id >= 0 ? id : null;
 }
 
+async function moveToTrash(command) {
+  const id = validMessageId(command.id);
+  if (id === null || !command.accountId || !command.folderPath) {
+    throw new Error("Missing message or folder");
+  }
+
+  // A normal Delete can expunge mail depending on account preferences.
+  const folders = await messenger.folders.query({
+    accountId: command.accountId,
+    specialUse: ["trash"],
+  });
+  const [trash] = folders;
+  if (
+    folders.length !== 1 ||
+    trash.isVirtual ||
+    trash.accountId !== command.accountId ||
+    !trash.specialUse?.includes("trash")
+  ) {
+    throw new Error("Could not identify a unique Trash folder for this account");
+  }
+
+  const message = await messenger.messages.get(id);
+  const source = message.folder;
+  if (
+    !source ||
+    source.accountId !== command.accountId ||
+    source.path !== command.folderPath ||
+    (message.headerMessageId || "") !== command.headerMessageId ||
+    message.read ||
+    source.path === trash.path
+  ) {
+    throw new Error("Message changed. Refresh the panel and try again.");
+  }
+  // Thunderbird can fall back to copying when the source is read-only.
+  const capabilities = await messenger.folders.getFolderCapabilities(source.id);
+  if (!capabilities.canDeleteMessages) {
+    throw new Error("Cannot move messages out of this folder");
+  }
+  await messenger.messages.move([id], trash.id);
+}
+
 async function executeCommand(command) {
   const op = command && command.op;
   const seq = command && command.seq;
@@ -225,6 +267,8 @@ async function executeCommand(command) {
         throw new Error("invalid message id");
       }
       await messenger.messages.archive([id]);
+    } else if (op === "trash") {
+      await moveToTrash(command);
     } else if (op === "compose") {
       await messenger.compose.beginNew();
     } else if (op === "reply") {

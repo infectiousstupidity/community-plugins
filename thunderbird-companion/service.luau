@@ -199,6 +199,7 @@ local function apply_snapshot(snapshot)
     table.insert(messages, message)
   end
 
+  state.session = snapshot.session
   raw_snapshot = snapshot
   state.unreadCount = math.max(0, math.floor(tonumber(snapshot.unreadCount) or 0))
   state.messages = messages
@@ -282,24 +283,26 @@ local function bridge_version_status()
   return compatible, detected, installed_version, required_version
 end
 
-local function bridge_connection_active()
+local function active_session()
   local connection = decode_file(CONNECTION_PATH)
   if type(connection) ~= "table" or tonumber(connection.schemaVersion) ~= 1 then
-    return false
+    return nil
   end
   local heartbeat_at = tonumber(connection.heartbeatAt) or 0
   local heartbeat_seconds = math.floor(heartbeat_at / 1000)
   local age_seconds = os.time() - heartbeat_seconds
-  return heartbeat_seconds > 0
-    and age_seconds >= 0
-    and age_seconds <= CONNECTION_STALE_AFTER_SECONDS
+  if heartbeat_seconds > 0 and age_seconds >= 0 and age_seconds <= CONNECTION_STALE_AFTER_SECONDS then
+    return connection.session
+  end
+  return nil
 end
 
 local function update_status()
   local compatible, detected, installed_version, required_version = bridge_version_status()
   state.bridgeInstalled = compatible
   state.bridgeDetected = detected
-  state.bridgeConnected = bridge_connection_active()
+  local session = active_session()
+  state.bridgeConnected = type(session) == "string" and session ~= ""
   state.bridgeVersion = installed_version
   state.requiredBridgeVersion = required_version
   state.thunderbirdAvailable = command_available()
@@ -318,7 +321,9 @@ local function update_status()
     state.status = "thunderbird_missing"
   elseif not state.bridgeInstalled then
     state.status = state.bridgeDetected and "bridge_incompatible" or "setup_required"
-  elseif state.bridgeConnected and fresh then
+  elseif state.bridgeConnected and raw_snapshot and raw_snapshot.extensionVersion ~= required_version then
+    state.status = "bridge_incompatible"
+  elseif state.bridgeConnected and state.session == session and fresh then
     state.status = "online"
   elseif state.bridgeConnected and last_seen > 0 then
     state.status = "stale"
@@ -350,6 +355,7 @@ local function queue_bridge_command(command)
     mark_read = true,
     mark_all_read = true,
     archive = true,
+    trash = true,
     compose = true,
     reply = true,
     refresh = true,
@@ -362,16 +368,35 @@ local function queue_bridge_command(command)
     op = command.op,
     seq = command.seq or next_command_seq(),
   }
-  if command.op == "open_message"
-    or command.op == "mark_read"
-    or command.op == "archive"
-    or command.op == "reply"
-  then
-    local id = tonumber(command.id)
-    if id == nil or id < 0 then
-      return false, "invalid message id"
+  if command.op ~= "refresh" and command.op ~= "compose" then
+    if state.status ~= "online" or not state.session or command.session ~= state.session then
+      return false, "mail session changed or offline"
     end
-    encoded_command.id = math.floor(id)
+    encoded_command.session = state.session
+    encoded_command.queuedAt = now_ms()
+    if command.op ~= "mark_all_read" then
+      local id = tonumber(command.id)
+      if not id or id < 0 or id % 1 ~= 0 then
+        return false, "invalid message id"
+      end
+      encoded_command.id = id
+      if command.op == "trash" then
+        if noctalia.getConfig("show_trash") ~= true then
+          return false, "Move to Trash is disabled"
+        end
+        for _, message in ipairs(state.messages) do
+          if message.id == id then
+            encoded_command.accountId = message.accountId
+            encoded_command.folderPath = message.folderPath
+            encoded_command.headerMessageId = message.headerMessageId
+            break
+          end
+        end
+        if not encoded_command.accountId then
+          return false, "message is no longer in the panel"
+        end
+      end
+    end
   end
 
   local ok, encoded = pcall(noctalia.json.encode, encoded_command)
@@ -566,6 +591,10 @@ function onIpc(event, payload)
   elseif event == "cmd" and payload then
     local ok, command = pcall(noctalia.json.decode, payload)
     if ok and type(command) == "table" then
+      -- Existing IPC callers supply only an ID. Trash requires an explicit session.
+      if command.op ~= "trash" and command.session == nil then
+        command.session = state.session
+      end
       command.seq = command.seq or next_command_seq()
       handle_command(command)
     end

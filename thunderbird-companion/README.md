@@ -72,6 +72,15 @@ archive it according to Thunderbird's account settings, or open a reply compose
 window. The panel provides compose, mark-all-read, refresh, launch, setup, and
 close actions as appropriate.
 
+Click the message text to open it even if the Open button is hidden. Each
+button can be toggled independently. To keep four buttons, turn off Open
+and enable Move to Trash. This moves unread mail to the account’s unique
+Trash folder and never calls permanent delete. If the destination is missing
+or ambiguous, the action fails. Cached rows are read-only while disconnected.
+
+After upgrading, select **Update companion** and install the rebuilt XPI in
+Thunderbird. Both the native host and the extension must be updated.
+
 ## Settings
 
 | Setting | Type | Default | Description |
@@ -79,6 +88,8 @@ close actions as appropriate.
 | `notify_new` | `bool` | `false` | Show Noctalia notifications for newly reported unread messages. |
 | `max_messages` | `int` | `20` | Recent unread rows shown in the panel (5–50). |
 | `thunderbird_command` | `string` | `thunderbird` | Command used for launch and fallback compose actions. |
+| `show_open_message`, `show_reply`, `show_mark_read`, `show_archive` | `bool` | `true` | Show each message button independently. |
+| `show_trash` | `bool` | `false` | Enable Move to Trash. |
 | Widget `glyph` | `glyph` | `mail` | Bar icon. |
 
 ## IPC
@@ -96,7 +107,10 @@ noctalia msg plugin mdj2812/thunderbird-companion:bridge all cmd '{"op":"reply",
 `cmd` accepts `open_message`, `mark_read`, `archive`, and `reply` operations
 with the current numeric Thunderbird message `id`, plus `mark_all_read` without
 an ID. Message IDs are session-scoped, so scripts should obtain them from the
-latest bridge snapshot rather than storing them.
+latest bridge snapshot rather than storing them. Pass its `session` to reject
+requests from an earlier connection. The optional `trash` command requires
+`show_trash`, a visible message ID and the matching `session` from that same
+snapshot. Queued message actions expire after 15 seconds.
 
 ## Notes
 
