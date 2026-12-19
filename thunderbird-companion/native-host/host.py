@@ -13,9 +13,11 @@ Nothing is written to stdout except framed native-messaging responses.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import secrets
+import select
 import struct
 import sys
 import time
@@ -29,6 +31,7 @@ ALLOWED_COMMANDS = {
     "mark_read",
     "mark_all_read",
     "archive",
+    "trash",
     "compose",
     "reply",
     "refresh",
@@ -37,13 +40,16 @@ ALLOWED_COMMANDS = {
 STATE_HOME = Path(
     os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state"
 ).expanduser()
-BRIDGE_DIR = STATE_HOME / "noctalia" / "thunderbird-companion"
+# Older hosts do not lock or check sessions. Never share their command queue.
+BRIDGE_DIR = STATE_HOME / "noctalia" / "thunderbird-companion" / "v2"
 SNAPSHOT_PATH = BRIDGE_DIR / "snapshot.json"
 COMMAND_DIR = BRIDGE_DIR / "commands"
 ACTION_RESULT_PATH = BRIDGE_DIR / "action-result.json"
 BRIDGE_ERROR_PATH = BRIDGE_DIR / "bridge-error.json"
 CONNECTION_PATH = BRIDGE_DIR / "connection.json"
 HEARTBEAT_INTERVAL_SECONDS = 2.0
+IDLE_TIMEOUT_SECONDS = 15
+COMMAND_TTL_MS = 15000
 
 
 def ensure_bridge_dir() -> None:
@@ -94,7 +100,11 @@ def read_exact(length: int) -> bytes | None:
     chunks: list[bytes] = []
     remaining = length
     while remaining > 0:
-        chunk = sys.stdin.buffer.read(remaining)
+        # The extension polls every 1.5 s. Release ownership if it goes silent.
+        # Use unbuffered reads so select also works for back-to-back frames.
+        if not select.select([sys.stdin], [], [], IDLE_TIMEOUT_SECONDS)[0]:
+            return None
+        chunk = os.read(sys.stdin.fileno(), remaining)
         if not chunk:
             return None
         chunks.append(chunk)
@@ -127,14 +137,29 @@ def send_native_message(payload: dict[str, Any]) -> None:
     sys.stdout.buffer.flush()
 
 
-def valid_command(payload: Any) -> dict[str, Any] | None:
-    if not isinstance(payload, dict) or payload.get("op") not in ALLOWED_COMMANDS:
+def valid_command(payload: Any, session: str) -> dict[str, Any] | None:
+    if not isinstance(payload, dict) or not isinstance(payload.get("op"), str):
+        return None
+    if payload["op"] not in ALLOWED_COMMANDS:
         return None
     command = {
         "op": payload["op"],
         "seq": payload.get("seq"),
     }
-    if payload["op"] in {"open_message", "mark_read", "archive", "reply"}:
+    # Message IDs can be reused after a restart. Never replay an old queue.
+    if payload["op"] not in {"compose", "refresh"}:
+        queued_at = payload.get("queuedAt")
+        if payload.get("session") != session or not isinstance(queued_at, int):
+            return None
+        if not 0 <= int(time.time() * 1000) - queued_at < COMMAND_TTL_MS:
+            return None
+        command["expiresAt"] = queued_at + COMMAND_TTL_MS
+    if payload["op"] == "trash":
+        for key in ("accountId", "folderPath", "headerMessageId"):
+            if not isinstance(payload.get(key), str):
+                return None
+            command[key] = payload[key]
+    if payload["op"] in {"open_message", "mark_read", "archive", "reply", "trash"}:
         message_id = payload.get("id")
         if not isinstance(message_id, int) or isinstance(message_id, bool) or message_id < 0:
             return None
@@ -142,7 +167,7 @@ def valid_command(payload: Any) -> dict[str, Any] | None:
     return command
 
 
-def take_commands() -> list[dict[str, Any]]:
+def take_commands(session: str) -> list[dict[str, Any]]:
     processing = sorted(COMMAND_DIR.glob("processing-command-*.json"))
     for command_path in sorted(COMMAND_DIR.glob("command-*.json")):
         claimed = command_path.with_name(f"processing-{command_path.name}")
@@ -156,7 +181,7 @@ def take_commands() -> list[dict[str, Any]]:
     for path in processing:
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-            command = valid_command(payload)
+            command = valid_command(payload, session)
             if command:
                 commands.append(command)
         except (OSError, json.JSONDecodeError) as error:
@@ -169,20 +194,14 @@ def take_commands() -> list[dict[str, Any]]:
     return commands
 
 
-def handle_message(message: dict[str, Any]) -> dict[str, Any]:
+def handle_message(message: dict[str, Any], session: str) -> dict[str, Any]:
     message_type = message.get("type")
-
-    if message_type == "hello":
-        return {
-            "type": "hello_ack",
-            "host": HOST_NAME,
-            "hostTime": int(time.time() * 1000),
-        }
 
     if message_type == "snapshot":
         snapshot = message.get("data")
         if not isinstance(snapshot, dict) or snapshot.get("schemaVersion") != 1:
             return {"type": "error", "error": "invalid snapshot"}
+        snapshot["session"] = session
         snapshot["receivedAt"] = int(time.time() * 1000)
         atomic_write_json(SNAPSHOT_PATH, snapshot)
         try:
@@ -213,18 +232,37 @@ def handle_message(message: dict[str, Any]) -> dict[str, Any]:
         return {"type": "ack", "for": "action_result"}
 
     if message_type == "poll":
-        return {"type": "commands", "commands": take_commands()}
+        return {"type": "commands", "commands": take_commands(session)}
 
     return {"type": "error", "error": "unsupported message type"}
 
 
 def main() -> int:
+    # During an upgrade an older extension can still start the installed host.
+    hello = read_native_message()
+    if not hello or hello.get("type") != "hello" or hello.get("bridgeProtocol") != 2:
+        return 0
     ensure_bridge_dir()
+    # Overlapping native connections must not alternate heartbeats or claim
+    # each other's commands. The extension retries after a disconnect.
+    directory = os.open(BRIDGE_DIR, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        return serve()
+    finally:
+        os.close(directory)
+
+
+def serve() -> int:
     session = secrets.token_hex(16)
     connected_at = int(time.time() * 1000)
     last_heartbeat = time.monotonic()
     write_connection_status(session, connected_at)
     try:
+        send_native_message({"type": "hello_ack", "bridgeProtocol": 2, "host": HOST_NAME})
         while True:
             try:
                 message = read_native_message()
@@ -234,7 +272,7 @@ def main() -> int:
                 if now - last_heartbeat >= HEARTBEAT_INTERVAL_SECONDS:
                     write_connection_status(session, connected_at)
                     last_heartbeat = now
-                send_native_message(handle_message(message))
+                send_native_message(handle_message(message, session))
             except (BrokenPipeError, EOFError):
                 return 0
             except Exception as error:  # Keep the host alive for recoverable input errors.

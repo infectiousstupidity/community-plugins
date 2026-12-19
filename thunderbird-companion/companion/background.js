@@ -35,6 +35,15 @@ function postNative(message) {
   }
 }
 
+function scheduleReconnect() {
+  if (!reconnectTimer) {
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connectNative();
+    }, RECONNECT_DELAY_MS);
+  }
+}
+
 function connectNative() {
   if (nativePort) {
     return;
@@ -42,9 +51,21 @@ function connectNative() {
 
   try {
     const port = messenger.runtime.connectNative(HOST_NAME);
-    nativePort = port;
-
-    port.onMessage.addListener(onNativeMessage);
+    // Publish the port only after the host confirms it uses the isolated queue.
+    port.onMessage.addListener((message) => {
+      if (message.type === "hello_ack") {
+        if (message.bridgeProtocol !== 2) {
+          // A local disconnect does not fire onDisconnect, so retry here.
+          port.disconnect();
+          scheduleReconnect();
+          return;
+        }
+        nativePort = port;
+        scheduleSync(0);
+      } else if (port === nativePort) {
+        onNativeMessage(port, message);
+      }
+    });
     port.onDisconnect.addListener(() => {
       const error = messenger.runtime.lastError;
       if (error) {
@@ -53,24 +74,13 @@ function connectNative() {
       if (nativePort === port) {
         nativePort = null;
       }
-      if (!reconnectTimer) {
-        reconnectTimer = setTimeout(() => {
-          reconnectTimer = null;
-          connectNative();
-        }, RECONNECT_DELAY_MS);
-      }
+      scheduleReconnect();
     });
 
-    postNative({ type: "hello", extensionVersion: messenger.runtime.getManifest().version });
-    scheduleSync(0);
+    port.postMessage({ type: "hello", bridgeProtocol: 2 });
   } catch (error) {
     console.warn("Thunderbird Companion: native bridge unavailable", error);
-    if (!reconnectTimer) {
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = null;
-        connectNative();
-      }, RECONNECT_DELAY_MS);
-    }
+    scheduleReconnect();
   }
 }
 
@@ -138,6 +148,7 @@ async function buildSnapshot() {
 
   return {
     schemaVersion: 1,
+    extensionVersion: messenger.runtime.getManifest().version,
     generatedAt: Date.now(),
     unreadCount: unread.length,
     accounts: accounts.map((account) => ({
@@ -151,10 +162,11 @@ async function buildSnapshot() {
   };
 }
 
-async function markAllRead() {
+async function markAllRead(checkCurrent) {
   const { unread } = await collectMailboxState();
   const batchSize = 25;
   for (let offset = 0; offset < unread.length; offset += batchSize) {
+    checkCurrent();
     await Promise.all(
       unread
         .slice(offset, offset + batchSize)
@@ -168,14 +180,19 @@ async function syncSnapshot() {
     syncAgain = true;
     return;
   }
+  const port = nativePort;
   syncRunning = true;
 
   try {
     const snapshot = await buildSnapshot();
-    postNative({ type: "snapshot", data: snapshot });
+    if (port === nativePort) {
+      postNative({ type: "snapshot", data: snapshot });
+    }
   } catch (error) {
     console.error("Thunderbird Companion: mailbox snapshot failed", error);
-    postNative({ type: "snapshot_error", error: String(error) });
+    if (port === nativePort) {
+      postNative({ type: "snapshot_error", error: String(error) });
+    }
   } finally {
     syncRunning = false;
     if (syncAgain) {
@@ -200,11 +217,68 @@ function validMessageId(value) {
   return Number.isInteger(id) && id >= 0 ? id : null;
 }
 
-async function executeCommand(command) {
+async function moveToTrash(command, checkCurrent) {
+  const id = validMessageId(command.id);
+  if (id === null || !command.accountId || !command.folderPath) {
+    throw new Error("Missing message or folder");
+  }
+
+  // A normal Delete can expunge mail depending on account preferences.
+  const folders = await messenger.folders.query({
+    accountId: command.accountId,
+    specialUse: ["trash"],
+  });
+  const [trash] = folders;
+  if (
+    folders.length !== 1 ||
+    trash.isVirtual ||
+    trash.accountId !== command.accountId ||
+    !trash.specialUse?.includes("trash")
+  ) {
+    throw new Error("Could not identify a unique Trash folder for this account");
+  }
+
+  const message = await messenger.messages.get(id);
+  const source = message.folder;
+  if (
+    !source ||
+    source.accountId !== command.accountId ||
+    source.path !== command.folderPath ||
+    (message.headerMessageId || "") !== command.headerMessageId ||
+    message.read ||
+    source.path === trash.path
+  ) {
+    throw new Error("Message changed. Refresh the panel and try again.");
+  }
+  // Thunderbird can fall back to copying when the source is read-only.
+  const capabilities = await messenger.folders.getFolderCapabilities(source.id);
+  if (!capabilities.canDeleteMessages) {
+    throw new Error("Cannot move messages out of this folder");
+  }
+  checkCurrent();
+  await messenger.messages.move([id], trash.id);
+}
+
+async function executeCommand(port, command) {
   const op = command && command.op;
   const seq = command && command.seq;
 
+  // A native port belongs to exactly one host session. Work may wait behind
+  // earlier commands or asynchronous folder lookups after the host accepts it.
+  function checkCurrent() {
+    if (nativePort !== port) {
+      throw new Error("Mail session changed");
+    }
+    if (
+      op !== "refresh" && op !== "compose" &&
+      (!Number.isSafeInteger(command.expiresAt) || Date.now() >= command.expiresAt)
+    ) {
+      throw new Error("Mail action expired");
+    }
+  }
+
   try {
+    checkCurrent();
     if (op === "open_message") {
       const id = validMessageId(command.id);
       if (id === null) {
@@ -218,13 +292,15 @@ async function executeCommand(command) {
       }
       await messenger.messages.update(id, { read: true });
     } else if (op === "mark_all_read") {
-      await markAllRead();
+      await markAllRead(checkCurrent);
     } else if (op === "archive") {
       const id = validMessageId(command.id);
       if (id === null) {
         throw new Error("invalid message id");
       }
       await messenger.messages.archive([id]);
+    } else if (op === "trash") {
+      await moveToTrash(command, checkCurrent);
     } else if (op === "compose") {
       await messenger.compose.beginNew();
     } else if (op === "reply") {
@@ -237,9 +313,15 @@ async function executeCommand(command) {
       throw new Error(`unsupported operation: ${String(op)}`);
     }
 
+    if (nativePort !== port) {
+      return;
+    }
     postNative({ type: "action_result", seq, op, ok: true });
     await syncSnapshot();
   } catch (error) {
+    if (nativePort !== port) {
+      return;
+    }
     console.error(`Thunderbird Companion: ${String(op)} failed`, error);
     postNative({
       type: "action_result",
@@ -251,12 +333,12 @@ async function executeCommand(command) {
   }
 }
 
-function onNativeMessage(message) {
+function onNativeMessage(port, message) {
   if (!message || message.type !== "commands" || !Array.isArray(message.commands)) {
     return;
   }
   for (const command of message.commands) {
-    commandChain = commandChain.then(() => executeCommand(command));
+    commandChain = commandChain.then(() => executeCommand(port, command));
   }
 }
 

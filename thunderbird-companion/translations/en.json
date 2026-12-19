@@ -42,6 +42,7 @@
     "status_stale": "Last snapshot is stale",
     "status_thunderbird_missing": "Thunderbird command not found",
     "title": "Thunderbird",
+    "trash": "Move to Trash",
     "unknown_folder": "Unknown folder",
     "unknown_sender": "Unknown sender",
     "unread": {
@@ -62,6 +63,26 @@
     "notify_new": {
       "description": "Show Noctalia notifications when new unread messages appear. Disabled by default to avoid duplicating Thunderbird notifications.",
       "label": "Notify about new mail"
+    },
+    "show_open_message": {
+      "description": "You can always open a message by clicking its text.",
+      "label": "Open message"
+    },
+    "show_reply": {
+      "description": "Show this button next to each unread message.",
+      "label": "Reply"
+    },
+    "show_mark_read": {
+      "description": "Show this button next to each unread message.",
+      "label": "Mark as read"
+    },
+    "show_archive": {
+      "description": "Show this button next to each unread message.",
+      "label": "Archive"
+    },
+    "show_trash": {
+      "description": "Move to the account’s Trash folder. Never delete permanently.",
+      "label": "Move to Trash"
     },
     "thunderbird_command": {
       "description": "Command used to launch Thunderbird. Change this for a wrapper or non-standard installation.",

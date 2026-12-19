@@ -19,10 +19,11 @@ local function trim(value)
   return noctalia.string.trim(tostring(value or ""))
 end
 
-local function send_command(op, id)
+local function send_command(op, id, session)
   command_seq += 1
   local command = {
     op = op,
+    session = session,
     seq = tostring(os.time()) .. "-panel-" .. tostring(command_seq),
   }
   if id ~= nil then
@@ -91,7 +92,48 @@ local function message_location(message)
   return #parts > 0 and table.concat(parts, " · ") or noctalia.tr("panel.unknown_folder")
 end
 
+local function message_actions(id, session)
+  local buttons = {}
+  local function add(op, glyph)
+    table.insert(buttons, ui.button({
+      glyph = glyph,
+      variant = "ghost",
+      controlSize = "sm",
+      tooltip = noctalia.tr("panel." .. op),
+      enabled = id ~= nil and session ~= nil,
+      onClick = function()
+        if id ~= nil and session ~= nil then
+          send_command(op, id, session)
+        end
+      end,
+    }))
+  end
+
+  if noctalia.getConfig("show_open_message") ~= false then
+    add("open_message", "external-link")
+  end
+  if noctalia.getConfig("show_reply") ~= false then
+    add("reply", "arrow-back-up")
+  end
+  if noctalia.getConfig("show_mark_read") ~= false then
+    add("mark_read", "check")
+  end
+  if noctalia.getConfig("show_archive") ~= false then
+    add("archive", "archive")
+  end
+  if noctalia.getConfig("show_trash") == true then
+    add("trash", "trash")
+  end
+
+  local rows = {}
+  for index = 1, #buttons, 2 do
+    table.insert(rows, ui.row({ gap = 3 }, { buttons[index], buttons[index + 1] }))
+  end
+  return #rows > 0 and ui.column({ gap = 3 }, rows) or nil
+end
+
 local function message_row(message)
+  local session = snapshot.status == "online" and snapshot.session or nil
   local id = tonumber(message.id)
   local subject = trim(message.subject)
   local author = trim(message.author)
@@ -110,8 +152,8 @@ local function message_row(message)
       gap = 3,
       flexGrow = 1,
       onClick = function()
-        if id ~= nil then
-          send_command("open_message", id)
+        if id ~= nil and session ~= nil then
+          send_command("open_message", id, session)
         end
       end,
     }, {
@@ -139,60 +181,7 @@ local function message_row(message)
         maxLines = 1,
       }),
     }),
-    ui.column({ gap = 3 }, {
-      ui.row({ gap = 3 }, {
-        ui.button({
-          glyph = "external-link",
-          variant = "ghost",
-          controlSize = "sm",
-          tooltip = noctalia.tr("panel.open_message"),
-          enabled = id ~= nil,
-          onClick = function()
-            if id ~= nil then
-              send_command("open_message", id)
-            end
-          end,
-        }),
-        ui.button({
-          glyph = "arrow-back-up",
-          variant = "ghost",
-          controlSize = "sm",
-          tooltip = noctalia.tr("panel.reply"),
-          enabled = id ~= nil,
-          onClick = function()
-            if id ~= nil then
-              send_command("reply", id)
-            end
-          end,
-        }),
-      }),
-      ui.row({ gap = 3 }, {
-        ui.button({
-          glyph = "check",
-          variant = "ghost",
-          controlSize = "sm",
-          tooltip = noctalia.tr("panel.mark_read"),
-          enabled = id ~= nil,
-          onClick = function()
-            if id ~= nil then
-              send_command("mark_read", id)
-            end
-          end,
-        }),
-        ui.button({
-          glyph = "archive",
-          variant = "ghost",
-          controlSize = "sm",
-          tooltip = noctalia.tr("panel.archive"),
-          enabled = id ~= nil,
-          onClick = function()
-            if id ~= nil then
-              send_command("archive", id)
-            end
-          end,
-        }),
-      }),
-    }),
+    message_actions(id, session),
   })
 end
 
@@ -333,6 +322,7 @@ local function empty_state()
 end
 
 render = function()
+  local session = snapshot.status == "online" and snapshot.session or nil
   local unread = math.max(0, math.floor(tonumber(snapshot.unreadCount) or 0))
   local messages = type(snapshot.messages) == "table" and snapshot.messages or {}
   local body = {}
@@ -370,9 +360,9 @@ render = function()
         glyph = "checks",
         variant = "ghost",
         tooltip = noctalia.tr("panel.mark_all_read"),
-        enabled = snapshot.status == "online" and unread > 0,
+        enabled = session ~= nil and unread > 0,
         onClick = function()
-          send_command("mark_all_read")
+          send_command("mark_all_read", nil, session)
         end,
       }),
       ui.button({
@@ -417,6 +407,10 @@ noctalia.state.watch("thunderbird.snapshot", function(value)
     render()
   end
 end)
+
+function onConfigChanged()
+  render()
+end
 
 function onOpen(_context)
   local current = noctalia.state.get("thunderbird.snapshot")
