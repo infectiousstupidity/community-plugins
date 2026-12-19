@@ -123,7 +123,8 @@ snapshot. Queued message actions expire after 15 seconds.
   `~/.local/state/noctalia/thunderbird-companion/`).
 - Connected status comes from the native host's short-lived heartbeat, not from
   the cached snapshot. Removing the extension or closing Thunderbird therefore
-  changes the plugin to offline while retaining cached messages.
+  changes the plugin to offline while retaining cached messages. Only one native
+  host can own the state directory at a time; overlapping connections retry.
 - Setup copies the bundled native host, builds the bundled MailExtension, and
   writes the per-user native-host registration and XPI paths documented above.
   Panel buttons launch `thunderbird about:addons` or `xdg-open` only when

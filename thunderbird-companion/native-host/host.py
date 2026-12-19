@@ -13,6 +13,7 @@ Nothing is written to stdout except framed native-messaging responses.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import secrets
@@ -234,6 +235,20 @@ def handle_message(message: dict[str, Any], session: str) -> dict[str, Any]:
 
 def main() -> int:
     ensure_bridge_dir()
+    # Overlapping native connections must not alternate heartbeats or claim
+    # each other's commands. The extension retries after a disconnect.
+    directory = os.open(BRIDGE_DIR, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        return serve()
+    finally:
+        os.close(directory)
+
+
+def serve() -> int:
     session = secrets.token_hex(16)
     connected_at = int(time.time() * 1000)
     last_heartbeat = time.monotonic()
