@@ -78,10 +78,9 @@ and enable Move to Trash. This moves unread mail to the account’s unique
 Trash folder and never calls permanent delete. If the destination is missing
 or ambiguous, the action fails. Cached rows are read-only while disconnected.
 
-After upgrading, select **Update companion** and install the rebuilt XPI in
-Thunderbird. Both the native host and the extension must be updated. Protocol
-2 uses a separate state directory. It never imports pending commands from
-the old queue.
+After upgrading, select **Update companion** to install the native host, then
+install the rebuilt XPI in the mail client. Protocol 2 uses a separate `v2/`
+directory. The old snapshot and queue remain on disk but are not imported.
 
 ## Settings
 
@@ -112,7 +111,8 @@ with a numeric message `id`, plus `mark_all_read` without an ID. The optional
 Replace `SESSION` and `123` above with the session and message ID from the
 same `snapshot.json` in the state directory below. IDs can be reused after
 a restart. Pending actions expire after 15 seconds or a disconnect. A mail
-operation already handed to the client can still finish.
+operation already handed to the client can still finish. Marking all messages
+as read works in batches, so some may remain unread if the action expires.
 
 ## Notes
 

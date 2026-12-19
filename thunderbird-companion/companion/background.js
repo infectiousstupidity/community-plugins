@@ -35,6 +35,15 @@ function postNative(message) {
   }
 }
 
+function scheduleReconnect() {
+  if (!reconnectTimer) {
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connectNative();
+    }, RECONNECT_DELAY_MS);
+  }
+}
+
 function connectNative() {
   if (nativePort) {
     return;
@@ -46,7 +55,9 @@ function connectNative() {
     port.onMessage.addListener((message) => {
       if (message.type === "hello_ack") {
         if (message.bridgeProtocol !== 2) {
+          // A local disconnect does not fire onDisconnect, so retry here.
           port.disconnect();
+          scheduleReconnect();
           return;
         }
         nativePort = port;
@@ -63,23 +74,13 @@ function connectNative() {
       if (nativePort === port) {
         nativePort = null;
       }
-      if (!reconnectTimer) {
-        reconnectTimer = setTimeout(() => {
-          reconnectTimer = null;
-          connectNative();
-        }, RECONNECT_DELAY_MS);
-      }
+      scheduleReconnect();
     });
 
     port.postMessage({ type: "hello", bridgeProtocol: 2 });
   } catch (error) {
     console.warn("Thunderbird Companion: native bridge unavailable", error);
-    if (!reconnectTimer) {
-      reconnectTimer = setTimeout(() => {
-        reconnectTimer = null;
-        connectNative();
-      }, RECONNECT_DELAY_MS);
-    }
+    scheduleReconnect();
   }
 }
 

@@ -9,8 +9,9 @@ const trash = {
   accountId: "A", folderPath: "/Inbox", headerMessageId: "H",
 };
 
-function mailbox() {
+function mailbox(ackProtocol = 2) {
   const moves = [];
+  const timers = [];
   const listener = { addListener() {} };
   let port;
   let now = 1000;
@@ -20,7 +21,8 @@ function mailbox() {
       connectNative() {
         port = {
           onMessage: { addListener(fn) { port.receive = fn; } },
-          onDisconnect: { addListener(fn) { port.disconnect = fn; } },
+          onDisconnect: { addListener(fn) { port.peerDisconnect = fn; } },
+          disconnect() { this.closed = true; },
           sent: [],
           postMessage(message) { this.sent.push(message); },
         };
@@ -40,22 +42,24 @@ function mailbox() {
     },
   };
   const context = vm.createContext({
-    messenger, setInterval() {}, setTimeout() {}, clearTimeout() {}, Date: { now: () => now },
+    messenger, setInterval() {}, clearTimeout() {}, Date: { now: () => now },
+    setTimeout: (fn, ms) => timers.push({ fn, ms }),
   });
   vm.runInContext(script, context);
-  function handshake() {
+  function handshake(protocol = 2) {
     assert.equal(port.sent[0].bridgeProtocol, 2);
-    port.receive({ type: "hello_ack", bridgeProtocol: 2 });
+    port.receive({ type: "hello_ack", bridgeProtocol: protocol });
   }
-  handshake();
+  handshake(ackProtocol);
   return {
-    messenger, moves,
+    messenger, moves, timers, handshake,
+    port: () => port,
     submit(...commands) {
       port.receive({ type: "commands", commands });
       return vm.runInContext("commandChain", context);
     },
     reconnect() {
-      port.disconnect();
+      port.peerDisconnect();
       context.connectNative();
       handshake();
       return port.sent;
@@ -75,6 +79,19 @@ test("disconnect drops waiting Trash and results from the previous port", async 
   await pending;
   assert.deepEqual(box.moves, []);
   assert.equal(sent.length, 1);
+  await box.submit(trash);
+  assert.deepEqual(box.moves, [[22, "bin"]]);
+});
+
+test("mismatched hello_ack disconnects locally and retries to protocol 2", async () => {
+  const box = mailbox(1);
+  const stale = box.port();
+  assert.equal(stale.closed, true);
+  const retry = box.timers.find(timer => timer.ms === 5000);
+  assert.ok(retry, "local disconnect must schedule a retry");
+  retry.fn();
+  assert.notEqual(box.port(), stale);
+  box.handshake(2);
   await box.submit(trash);
   assert.deepEqual(box.moves, [[22, "bin"]]);
 });
